@@ -36,16 +36,17 @@ def get_domains_from_url(base_url, href):
             
     return valid_domains
 
-def get_page_domains(url):
+def get_page_domains(url, failures=None):
     """
     Fetches a page and returns a set of unique domains found in <a> tags.
-    Optionally filters for .gov.sg domains.
+    If the page cannot be fetched, the URL is appended to `failures` (when given)
+    so callers can tell a failed scrape apart from a page with no links.
     """
     try:
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
         }
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=15)
         response.raise_for_status()
         
         soup = BeautifulSoup(response.text, 'html.parser')
@@ -58,9 +59,11 @@ def get_page_domains(url):
         return domains
     except Exception as e:
         print(f"Error scraping {url}: {e}")
+        if failures is not None:
+            failures.append(url)
         return set()
 
-def update_whitelist_from_sgdi():
+def update_whitelist_from_sgdi(failures=None):
     base_urls = [
         "https://www.sgdi.gov.sg/ministries",
         "https://www.sgdi.gov.sg/statutory-boards",
@@ -72,13 +75,17 @@ def update_whitelist_from_sgdi():
         try:
             headers = {'User-Agent': 'Mozilla/5.0'}
             resp = requests.get(page_url, headers=headers, timeout=10)
+            resp.raise_for_status()
             soup = BeautifulSoup(resp.text, 'html.parser')
             links = set()
             for a in soup.find_all('a', href=True):
                 full = urljoin(page_url, a['href'])
                 links.add(full)
             return links
-        except:
+        except Exception as e:
+            print(f"Error crawling {page_url}: {e}")
+            if failures is not None:
+                failures.append(page_url)
             return set()
 
     all_target_pages = []
@@ -89,6 +96,10 @@ def update_whitelist_from_sgdi():
         # We look for links that match the category being crawled
         section_id = url.split('/')[-1]
         section_pages = [link for link in links if f"/{section_id}/" in link]
+        if not section_pages and failures is not None and url not in failures:
+            # An index page that yields no entity pages means the layout changed
+            # or the fetch returned something unexpected: treat it as a failure.
+            failures.append(url)
         all_target_pages.extend(section_pages)
         
     unique_pages = list(set(all_target_pages))
@@ -99,12 +110,12 @@ def update_whitelist_from_sgdi():
     # Visit each entity page
     for i, page_url in enumerate(unique_pages):
         print(f"[{i+1}/{len(unique_pages)}] Scanning {page_url}...")
-        domains_on_page = get_page_domains(page_url)
+        domains_on_page = get_page_domains(page_url, failures)
         all_whitelisted_domains.update(domains_on_page)
         
     return list(all_whitelisted_domains)
 
-def update_whitelist_from_gov_trusted():
+def update_whitelist_from_gov_trusted(failures=None):
     url = "https://www.gov.sg/trusted-sites/"
     print(f"Starting crawl at {url}...")
     try:
@@ -144,12 +155,16 @@ def update_whitelist_from_gov_trusted():
                domains.add(d)
 
         print(f"Found {len(domains)} trusted sites.")
+        if not domains and failures is not None:
+            failures.append(url)
         return list(domains)
     except Exception as e:
         print(f"Error crawling {url}: {e}")
+        if failures is not None:
+            failures.append(url)
         return []
 
-def update_whitelist_from_mas():
+def update_whitelist_from_mas(failures=None):
     mas_url = "https://eservices.mas.gov.sg/fid/institution?count=0"
     print(f"Starting crawl at {mas_url}...")
     # Using filter_gov_sg=False because banks are commercial (e.g. dbs.com, uob.com)
@@ -158,13 +173,58 @@ def update_whitelist_from_mas():
     
     # Note: The MAS directory page might modify content via JS or pagination.
     # We will try a simple static scrape first.
-    return list(get_page_domains(mas_url))
+    domains = get_page_domains(mas_url, failures)
+    if not domains and failures is not None and mas_url not in failures:
+        failures.append(mas_url)
+    return list(domains)
 
-def update_whitelist():
+WHITELIST_PATH = os.path.join(os.path.dirname(__file__), "local_whitelist_domains.txt")
+
+# A clean scrape may still drop some domains (an agency is merged or renamed), but a
+# result this much smaller than the current list points to a broken scrape instead.
+MIN_SHRINK_RATIO = 0.8
+
+def read_whitelist(path=WHITELIST_PATH):
+    """Returns the domains currently saved in the whitelist file (empty set if missing)."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return {line.strip().lower() for line in f if line.strip()}
+    except FileNotFoundError:
+        return set()
+
+def write_whitelist(domains, path=WHITELIST_PATH):
+    """Writes the whitelist atomically so the bot never reads a half-written file."""
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        for domain in sorted(domains):
+            f.write(domain + "\n")
+    os.replace(tmp_path, path)
+
+def merge_whitelist(existing, scraped, scrape_failed):
+    """
+    Decides what the new whitelist should be.
+
+    The scraped list replaces the existing one only when every source scraped
+    cleanly and the result is not drastically smaller. Otherwise the scraped
+    domains are added to the existing list, so a partial failure can only grow
+    the whitelist, never shrink it.
+
+    Returns (new_domains, replaced) where replaced is True if old entries were dropped.
+    """
+    if not scraped:
+        return set(existing), False
+    if scrape_failed:
+        return set(existing) | set(scraped), False
+    if existing and len(scraped) < len(existing) * MIN_SHRINK_RATIO:
+        return set(existing) | set(scraped), False
+    return set(scraped), True
+
+def update_whitelist(path=WHITELIST_PATH):
     print("Starting automated whitelist update...")
-    sgdi_domains = update_whitelist_from_sgdi()
-    gov_trusted_domains = update_whitelist_from_gov_trusted()
-    mas_domains = update_whitelist_from_mas()
+    failures = []
+    sgdi_domains = update_whitelist_from_sgdi(failures)
+    gov_trusted_domains = update_whitelist_from_gov_trusted(failures)
+    mas_domains = update_whitelist_from_mas(failures)
     
     GLOBAL_COMPANIES = [
         "google.com", "microsoft.com", "apple.com", "amazon.com", "facebook.com", "github.com"
@@ -175,16 +235,24 @@ def update_whitelist():
         "apple.com", "amazon.com", "facebook.com", "instagram.com", "paypal.com"
     ]
     
-    all_domains = set(sgdi_domains + gov_trusted_domains + mas_domains + GLOBAL_COMPANIES + HIGH_PROFILE_BRANDS)
-    
-    print(f"\nTotal unique domains found: {len(all_domains)}")
+    scraped = set(sgdi_domains + gov_trusted_domains + mas_domains)
+    print(f"\nTotal unique domains scraped: {len(scraped)}")
     print(f"(SGDI: {len(sgdi_domains)}, Gov Trusted: {len(gov_trusted_domains)}, MAS: {len(mas_domains)})")
+    if failures:
+        print(f"{len(failures)} page(s) failed to scrape: {', '.join(failures[:5])}{' ...' if len(failures) > 5 else ''}")
     
-    whitelist_path = os.path.join(os.path.dirname(__file__), "local_whitelist_domains.txt")
-    with open(whitelist_path, "w", encoding="utf-8") as f:
-        for domain in sorted(all_domains):
-            f.write(domain + "\n")
-    print(f"Domains successfully saved to {whitelist_path}")
+    existing = read_whitelist(path)
+    new_domains, replaced = merge_whitelist(existing, scraped, scrape_failed=bool(failures))
+    new_domains |= set(GLOBAL_COMPANIES + HIGH_PROFILE_BRANDS)
+    
+    if replaced:
+        print(f"All sources scraped cleanly. Replacing whitelist ({len(existing)} -> {len(new_domains)} domains).")
+    else:
+        print(f"Scrape incomplete or much smaller than before. Keeping existing entries and adding new ones ({len(existing)} -> {len(new_domains)} domains).")
+    
+    write_whitelist(new_domains, path)
+    print(f"Domains successfully saved to {path}")
+    return new_domains
 
 def periodic_whitelist_update(engine):
     """Background task to periodically pull updates to the heuristic whitelist."""

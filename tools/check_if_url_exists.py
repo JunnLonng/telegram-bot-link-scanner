@@ -1,3 +1,4 @@
+import html
 import re
 import requests
 
@@ -41,9 +42,13 @@ def process_missing_schema_url(bot, message, original_url, loading_msg, engine, 
         try:
             result = engine.analyze_url(target_url)
             formatted_reply = format_analysis_result(target_url, result)
-            bot.send_message(message.chat.id, formatted_reply, parse_mode="Markdown")
+            bot.send_message(message.chat.id, formatted_reply, parse_mode="HTML")
         except Exception as e:
-            bot.send_message(message.chat.id, f"❌ An error occurred while analyzing `{target_url}`: {str(e)}")
+            bot.send_message(
+                message.chat.id,
+                f"❌ An error occurred while analyzing <code>{html.escape(target_url, quote=False)}</code>: {html.escape(str(e), quote=False)}",
+                parse_mode="HTML",
+            )
             
     try:
         bot.edit_message_text(
