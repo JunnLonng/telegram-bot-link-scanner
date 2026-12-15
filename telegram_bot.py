@@ -1,3 +1,4 @@
+import html
 import os
 import re
 import telebot
@@ -30,8 +31,17 @@ def initialize_components(token):
     engine = SecurityEngine()
     print("Security Engine is ready.")
 
+def esc(text):
+    """Escapes dynamic text (URLs, error messages, reasons) for Telegram's HTML parse mode."""
+    return html.escape(str(text), quote=False)
+
 def format_analysis_result(url, result):
-    """Formats the security engine JSON result into a readable Markdown string."""
+    """Formats the security engine result into a Telegram HTML message.
+
+    HTML is used instead of Markdown because Telegram's legacy Markdown only knows
+    *single-asterisk* bold and fails to parse messages whose URLs or reasons contain
+    stray '_', '*' or '`' characters. Every dynamic value is escaped with esc().
+    """
     verdict = result.get('verdict', 'Unknown')
     reasons = result.get('reasoning', [])
     action = result.get('action', 'Be careful')
@@ -44,9 +54,9 @@ def format_analysis_result(url, result):
         icon = "⛔️"
         
     reply_lines = [
-        f"🌐 **Target**: `{url}`",
-        f"{icon} **Verdict**: {verdict}\n",
-        "**Reasoning**:"
+        f"🌐 <b>Target</b>: <code>{esc(url)}</code>",
+        f"{icon} <b>Verdict</b>: {esc(verdict)}\n",
+        "<b>Reasoning</b>:"
     ]
     
     has_heightened_caution = any("External sources could not verify the link" in r for r in reasons)
@@ -58,9 +68,9 @@ def format_analysis_result(url, result):
                 
         # Cleanly remove "Tier X:" or "Tier X (Name):" prefixes
         clean_reason = re.sub(r'^Tier\s+\d+.*?:\s+', '', reason, flags=re.IGNORECASE)
-        reply_lines.append(f"• {clean_reason}")
+        reply_lines.append(f"• {esc(clean_reason)}")
         
-    reply_lines.append(f"\n**Action**: {action}")
+    reply_lines.append(f"\n<b>Action</b>: {esc(action)}")
     
     return "\n".join(reply_lines)
 
@@ -76,27 +86,27 @@ def handle_inactive_url(message, url, reply_to_mode=False):
         # Explicit note about the offline status
         result['reasoning'].append("Domain is currently offline / does not resolve to an IP address.")
         
-        if result['verdict'] == "**Dangerous**":
-            result['action'] = "**Domain is dangerous but inactive. Do not interact with it.**"
-        elif result['verdict'] == "**Suspicious**":
-            result['reasoning'].append("Detected **suspicious patterns** in this URL (e.g., unusual characters or brand imitation). Although the site is currently offline, these patterns are common in **phishing attacks**.")
-            result['action'] = "Exercise **strong caution**."
+        if result['verdict'] == "Dangerous":
+            result['action'] = "Domain is dangerous but inactive. Do not interact with it."
+        elif result['verdict'] == "Suspicious":
+            result['reasoning'].append("Detected suspicious patterns in this URL (e.g., unusual characters or brand imitation). Although the site is currently offline, these patterns are common in phishing attacks.")
+            result['action'] = "Exercise strong caution."
         else:
             result['action'] = "Domain is offline. Suggest to check again later when the site is back online."
             
         formatted_reply = format_analysis_result(url, result)
         
         if reply_to_mode:
-            bot.reply_to(message, formatted_reply, parse_mode="Markdown")
+            bot.reply_to(message, formatted_reply, parse_mode="HTML")
         else:
-            bot.send_message(message.chat.id, formatted_reply, parse_mode="Markdown")
+            bot.send_message(message.chat.id, formatted_reply, parse_mode="HTML")
             
     except Exception as e:
-        error_msg = f"❌ An error occurred while analyzing `{url}`: {str(e)}"
+        error_msg = f"❌ An error occurred while analyzing <code>{esc(url)}</code>: {esc(e)}"
         if reply_to_mode:
-            bot.reply_to(message, error_msg, parse_mode="Markdown")
+            bot.reply_to(message, error_msg, parse_mode="HTML")
         else:
-            bot.send_message(message.chat.id, error_msg)
+            bot.send_message(message.chat.id, error_msg, parse_mode="HTML")
 
 def process_message(message):
     """Main orchestration function to extract, validate, and analyze URLs in a message."""
@@ -112,8 +122,9 @@ def process_message(message):
     if status == "missing_schema":
         loading_msg = bot.reply_to(
             message, 
-            f"⚠️ **Missing scheme (https:// or http://) detected for** `{url}`\n"
-            "I will attempt to auto-fix and scan for both `http://` and `https://`..."
+            f"⚠️ <b>Missing scheme (https:// or http://) detected for</b> <code>{esc(url)}</code>\n"
+            "I will attempt to auto-fix and scan for both <code>http://</code> and <code>https://</code>...",
+            parse_mode="HTML"
         )
         process_missing_schema_url(bot, message, url, loading_msg, engine, handle_inactive_url, format_analysis_result)
         
@@ -123,7 +134,8 @@ def process_message(message):
     else:
         loading_msg = bot.reply_to(
             message, 
-            f"🔍 **URL detected**: `{url}`\n⏳ Analyzing with Security Logic Engine, please wait..."
+            f"🔍 <b>URL detected</b>: <code>{esc(url)}</code>\n⏳ Analyzing with Security Logic Engine, please wait...",
+            parse_mode="HTML"
         )
         try:
             result = engine.analyze_url(url)
@@ -137,7 +149,7 @@ def process_message(message):
                 chat_id=message.chat.id,
                 message_id=loading_msg.message_id,
                 text=formatted_reply_no_target, 
-                parse_mode="Markdown"
+                parse_mode="HTML"
             )
         except Exception as e:
             bot.edit_message_text(
@@ -153,11 +165,11 @@ def register_telebot_handlers():
     def send_welcome(message):
         bot.reply_to(
             message,
-            "👋 Welcome to the **Link Scanner Bot**!\n\n"
+            "👋 Welcome to the <b>Link Scanner Bot</b>!\n\n"
             "Feel free to forward messages containing a URL; I'll scan the URL automatically!\n\n"
-            "For more information on how this bot works, please refer to [GitHub Repository](https://github.com/JunnLonng/telegram-bot-link-scanner)."
-            ,
-            parse_mode="Markdown",
+            "For more information on how this bot works, please refer to the "
+            '<a href="https://github.com/JunnLonng/telegram-bot-link-scanner">GitHub Repository</a>.',
+            parse_mode="HTML",
             disable_web_page_preview=True
         )
 

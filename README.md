@@ -58,6 +58,19 @@ The Telegram can still function without the API keys, but it will not be able to
 python main.py
 ```
 
+**Or run it with Docker:**
+```bash
+docker build -t telegram-bot-link-scanner .
+docker run -d --restart unless-stopped --env-file .env --name link-scanner telegram-bot-link-scanner
+```
+The whitelist refreshes inside the container every 24 hours. Domains the bot learns into the local blacklist are kept until the container is removed; rebuilding the image starts from the blacklist in the repository.
+
+**Run the tests:**
+```bash
+pip install pytest
+python -m pytest
+```
+
 ---
 
 ## Documentation
